@@ -12,4 +12,4 @@ Metadata:
 - SHA1: 6a6bde1cda8e176e5fbc7a32a9af430424f3d528
 - SHA256: b1099fe4e9c29d2e66d19c4b34da5ddf526f6958d64fdfdda5972944fbbcd87c
 - Source URL: https://tmpfiles.org/dl/1795448884.50f5e0a899374cd0/wMADjv1KTNbG/early_xmas.zip
-- Current URL: https://andres9890.github.io/files/early_xmas.zip
+- Current URL: https://download.files.int.yt/early_xmas.zip

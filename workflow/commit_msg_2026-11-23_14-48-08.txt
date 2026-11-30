@@ -12,4 +12,4 @@ Metadata:
 - SHA1: 800f94050a2ebb93e39f315a1d3ab77290b72ab1
 - SHA256: 7545a2f7fb4b399cf8850987f087ed9a4d8499ddb6d6c2d642fd60c27f569730
 - Source URL: https://tmpfiles.org/dl/1795445530.e102d5f9180dbc00/wLAfjo3N7wRI/early_xmas.zip
-- Current URL: https://andres9890.github.io/files/early_xmas-password-is-thankyoucyberleek.zip
+- Current URL: https://download.files.int.yt/early_xmas-password-is-thankyoucyberleek.zip
