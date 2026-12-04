@@ -16,6 +16,35 @@ on:
         required: false
         default: false
         type: boolean
+      release:
+        description: 'Upload the download to a new GitHub release instead of committing it (auto = only when 100 MB or larger)'
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - always
+          - never
+      release_tag:
+        description: 'Release tag to upload to; adds to that release if it exists (blank = new download-<timestamp> release)'
+        required: false
+        default: ''
+        type: string
+      release_name:
+        description: 'Title for a new release (blank = the file name)'
+        required: false
+        default: ''
+        type: string
+      release_notes:
+        description: 'Notes for a new release, shown above the file metadata'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark a new release as a pre-release'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -37,6 +66,11 @@ jobs:
         env:
           DOWNLOAD_URL: ${{ inputs.url }}
           MOVE_EXISTING_FILES: ${{ inputs.move_existing_files }}
+          RELEASE_MODE: ${{ inputs.release }}
+          REQUESTED_RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          RELEASE_PRERELEASE: ${{ inputs.prerelease }}
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -44,7 +78,19 @@ jobs:
 
           DOWNLOAD_URL="${DOWNLOAD_URL:-}"
           MOVE_EXISTING_FILES="${MOVE_EXISTING_FILES:-false}"
+          RELEASE_MODE="${RELEASE_MODE:-auto}"
+          REQUESTED_RELEASE_TAG="${REQUESTED_RELEASE_TAG:-}"
+          RELEASE_NAME="${RELEASE_NAME:-}"
+          RELEASE_NOTES="${RELEASE_NOTES:-}"
+          RELEASE_PRERELEASE="${RELEASE_PRERELEASE:-false}"
           EVENT_NAME="${EVENT_NAME:-workflow_dispatch}"
+          case "$RELEASE_MODE" in
+            auto|always|never) ;;
+            *)
+              echo "Error: release must be auto, always, or never (got '$RELEASE_MODE')."
+              exit 1
+              ;;
+          esac
           if [[ -z "$DOWNLOAD_URL" && "$MOVE_EXISTING_FILES" != true && "$EVENT_NAME" != push ]]; then
             echo "No URL provided and moving existing files is disabled. Nothing to do."
             exit 0
@@ -55,6 +101,11 @@ jobs:
           trap 'rm -rf -- "$TEMP_DIR"' EXIT
           DOWNLOADED_PATH=""
           DOWNLOAD_ADDED=false
+          USE_RELEASE=false
+          RELEASE_UPLOADED=false
+          RELEASE_TAG=""
+          RELEASE_PAGE=""
+          RELEASE_ASSET_URL=""
           FILE=""
           CURRENT_URL="N/A (no download requested)"
 
@@ -71,6 +122,7 @@ jobs:
           import sys
           from decimal import Decimal, localcontext
           from pathlib import Path
+          from urllib.error import HTTPError
           from urllib.parse import quote, quote_from_bytes
           from urllib.request import Request, urlopen
 
@@ -100,10 +152,13 @@ jobs:
               return BASE_URL + quote(filename, safe="")
 
 
-          def github_items(endpoint):
-              api_url = os.environ.get(
+          def api_base():
+              return os.environ.get(
                   "GITHUB_API_URL", "https://api.github.com"
               ).rstrip("/")
+
+
+          def api_headers(extra=None):
               headers = {
                   "Accept": "application/vnd.github+json",
                   "User-Agent": "release-redirect-generator",
@@ -112,6 +167,35 @@ jobs:
               token = os.environ.get("GITHUB_TOKEN", "")
               if token:
                   headers["Authorization"] = f"Bearer {token}"
+              if extra:
+                  headers.update(extra)
+              return headers
+
+
+          def repository_name():
+              repository = os.environ.get("GITHUB_REPOSITORY", "")
+              if not re.fullmatch(r"[^/]+/[^/]+", repository):
+                  raise RuntimeError("GITHUB_REPOSITORY must contain owner/repo")
+              return repository
+
+
+          def github_json(method, url, payload=None):
+              data = None
+              extra = {}
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  extra["Content-Type"] = "application/json"
+              request = Request(
+                  url, data=data, method=method, headers=api_headers(extra)
+              )
+              with urlopen(request, timeout=60) as response:
+                  body = response.read()
+              return json.loads(body) if body else None
+
+
+          def github_items(endpoint):
+              api_url = api_base()
+              headers = api_headers()
               page = 1
               while True:
                   request = Request(
@@ -143,10 +227,51 @@ jobs:
               )
 
 
+          def validate_asset(name, url):
+              if (
+                  not name or name in (".", "..")
+                  or "/" in name or "\\" in name or "\0" in name
+              ):
+                  raise RuntimeError(f"Invalid release filename: {name!r}")
+              if not url.startswith("https://"):
+                  raise RuntimeError(f"Invalid download URL for {name!r}")
+
+
+          def redirect_change(name, url):
+              """Return (target, content) when a redirect page must be written."""
+              target = Path(name + ".html")
+              content = release_redirect_html(url)
+              if target.is_symlink() or (
+                  target.exists() and not target.is_file()
+              ):
+                  raise RuntimeError(f"Cannot replace non-file: {target}")
+              if target.exists():
+                  existing = target.read_text(encoding="utf-8")
+                  if existing == content:
+                      return None
+                  # Existing minimal redirect pages can be refreshed;
+                  # unrelated HTML documents are preserved.
+                  if not re.fullmatch(
+                      r'\s*<!DOCTYPE html>\s*<html>\s*<head>\s*'
+                      r'<meta\b[^>]*http-equiv=["\x27]refresh["\x27][^>]*>\s*'
+                      r'<script>\s*window\.location\.replace\(.*?\);\s*</script>\s*'
+                      r'</head>\s*<body>\s*</body>\s*</html>\s*',
+                      existing, flags=re.IGNORECASE | re.DOTALL,
+                  ):
+                      raise RuntimeError(
+                          f"Refusing to overwrite unrelated HTML: {target}"
+                      )
+              return target, content
+
+
+          def write_redirects(changes):
+              for target, content in changes:
+                  target.write_text(content, encoding="utf-8")
+                  subprocess.run(["git", "add", "-f", "--", str(target)], check=True)
+
+
           def generate_release_redirects():
-              repository = os.environ.get("GITHUB_REPOSITORY", "")
-              if not re.fullmatch(r"[^/]+/[^/]+", repository):
-                  raise RuntimeError("GITHUB_REPOSITORY must contain owner/repo")
+              repository = repository_name()
               releases = sorted(
                   (
                       release for release in github_items(
@@ -172,13 +297,7 @@ jobs:
                           continue
                       name = asset.get("name", "")
                       url = asset.get("browser_download_url", "")
-                      if (
-                          not name or name in (".", "..")
-                          or "/" in name or "\\" in name or "\0" in name
-                      ):
-                          raise RuntimeError(f"Invalid release filename: {name!r}")
-                      if not url.startswith("https://"):
-                          raise RuntimeError(f"Invalid download URL for {name!r}")
+                      validate_asset(name, url)
                       # A shared filename points to its newest published release.
                       selected.setdefault(name, url)
 
@@ -186,36 +305,160 @@ jobs:
               for name, url in sorted(
                   selected.items(), key=lambda item: (item[0].casefold(), item[0])
               ):
-                  target = Path(name + ".html")
-                  content = release_redirect_html(url)
-                  if target.is_symlink() or (
-                      target.exists() and not target.is_file()
-                  ):
-                      raise RuntimeError(f"Cannot replace non-file: {target}")
-                  if target.exists():
-                      existing = target.read_text(encoding="utf-8")
-                      if existing == content:
-                          continue
-                      # Existing minimal redirect pages can be refreshed;
-                      # unrelated HTML documents are preserved.
-                      if not re.fullmatch(
-                          r'\s*<!DOCTYPE html>\s*<html>\s*<head>\s*'
-                          r'<meta\b[^>]*http-equiv=["\x27]refresh["\x27][^>]*>\s*'
-                          r'<script>\s*window\.location\.replace\(.*?\);\s*</script>\s*'
-                          r'</head>\s*<body>\s*</body>\s*</html>\s*',
-                          existing, flags=re.IGNORECASE | re.DOTALL,
-                      ):
-                          raise RuntimeError(
-                              f"Refusing to overwrite unrelated HTML: {target}"
-                          )
-                  changes.append((target, content))
+                  change = redirect_change(name, url)
+                  if change is not None:
+                      changes.append(change)
 
-              for target, content in changes:
-                  target.write_text(content, encoding="utf-8")
-                  subprocess.run(["git", "add", "-f", "--", str(target)], check=True)
+              write_redirects(changes)
               print(
                   f"Checked {len(selected)} release files; "
                   f"created or updated {len(changes)} HTML redirects."
+              )
+
+
+          def tag_exists(repository, tag):
+              try:
+                  github_json(
+                      "GET",
+                      f"{api_base()}/repos/{repository}/git/ref/tags/"
+                      + quote(tag, safe=""),
+                  )
+              except HTTPError as error:
+                  if error.code == 404:
+                      return False
+                  raise
+              return True
+
+
+          def find_release_by_tag(repository, tag):
+              try:
+                  return github_json(
+                      "GET",
+                      f"{api_base()}/repos/{repository}/releases/tags/"
+                      + quote(tag, safe=""),
+                  )
+              except HTTPError as error:
+                  if error.code == 404:
+                      return None
+                  raise
+
+
+          def unique_asset_name(repository, release, name):
+              # Same naming rule as repository files: name(1).ext, name(2).ext, ...
+              taken = {
+                  asset.get("name", "") for asset in github_items(
+                      f"/repos/{repository}/releases/{release['id']}/assets"
+                  )
+              }
+              if name not in taken:
+                  return name
+              stem, suffix = name, ""
+              if "." in name[1:]:
+                  stem, extension = name.rsplit(".", 1)
+                  suffix = "." + extension
+              number = 1
+              while f"{stem}({number}){suffix}" in taken:
+                  number += 1
+              return f"{stem}({number}){suffix}"
+
+
+          def upload_release(
+              path, requested_tag, base_tag, title, notes_path, target,
+              prerelease, output_path,
+          ):
+              repository = repository_name()
+              path = Path(path)
+              size = path.stat().st_size
+
+              release = None
+              if requested_tag:
+                  tag = requested_tag
+                  release = find_release_by_tag(repository, tag)
+              else:
+                  # Without a tag, each upload gets its own release; add a number
+                  # if the timestamp tag is taken.
+                  tag = base_tag
+                  number = 1
+                  while tag_exists(repository, tag):
+                      tag = f"{base_tag}-{number}"
+                      number += 1
+
+              release_created = False
+              tag_created = False
+              if release is None:
+                  tag_created = not tag_exists(repository, tag)
+                  release = github_json(
+                      "POST", f"{api_base()}/repos/{repository}/releases",
+                      {
+                          "tag_name": tag,
+                          "target_commitish": target,
+                          "name": title,
+                          "body": Path(notes_path).read_text(encoding="utf-8"),
+                          "prerelease": prerelease == "true",
+                      },
+                  )
+                  release_created = True
+                  print(f"Created release {tag}: {release['html_url']}")
+              else:
+                  print(
+                      f"Adding to existing release {tag}: {release['html_url']} "
+                      "(its title, notes, and pre-release setting are unchanged)"
+                  )
+
+              try:
+                  asset_name = unique_asset_name(repository, release, path.name)
+                  upload_url = release["upload_url"].split("{", 1)[0]
+                  with path.open("rb") as handle:
+                      # The file is streamed, so large assets are not held in memory.
+                      request = Request(
+                          f"{upload_url}?name={quote(asset_name, safe='')}",
+                          data=handle,
+                          method="POST",
+                          headers=api_headers({
+                              "Content-Type": "application/octet-stream",
+                              "Content-Length": str(size),
+                          }),
+                      )
+                      with urlopen(request, timeout=600) as response:
+                          asset = json.load(response)
+              except BaseException:
+                  # Do not leave an empty release or a new tag behind; an existing
+                  # release or tag is left alone.
+                  cleanup = []
+                  if release_created:
+                      cleanup.append(release["url"])
+                  if tag_created:
+                      cleanup.append(
+                          f"{api_base()}/repos/{repository}/git/refs/tags/"
+                          + quote(tag, safe="")
+                      )
+                  for url in cleanup:
+                      try:
+                          github_json("DELETE", url)
+                      except Exception as error:
+                          print(f"Cleanup failed for {url}: {error}", file=sys.stderr)
+                  raise
+
+              # GitHub may rename assets, so use the name it reports.
+              name = asset["name"]
+              url = asset["browser_download_url"]
+              print(f"Uploaded release asset {name}: {url}")
+              try:
+                  validate_asset(name, url)
+                  change = redirect_change(name, url)
+                  if change is not None:
+                      write_redirects([change])
+                      print(f"Created redirect page {change[0]}")
+              except Exception as error:
+                  # The release already exists, so keep going and still commit the log.
+                  print(
+                      f"Warning: no redirect page for {name!r}: {error}",
+                      file=sys.stderr,
+                  )
+
+              values = (name, url, tag, release["html_url"])
+              Path(output_path).write_bytes(
+                  b"".join(value.encode("utf-8") + b"\0" for value in values)
               )
 
 
@@ -290,7 +533,11 @@ jobs:
                           filename = match.group(1)
 
                   url = NO_DOWNLOAD
-                  if filename:
+                  release_url = field(text, "Release Asset URL")
+                  if release_url:
+                      # Release uploads are not repository files; keep their link.
+                      url = release_url
+                  elif filename:
                       actual = find_current_file(filename, text)
                       byte_count = None
                       if actual is not None:
@@ -401,17 +648,30 @@ jobs:
               migrate_list_name()
           elif sys.argv[1] == "release-redirects":
               generate_release_redirects()
+          elif sys.argv[1] == "release-upload":
+              upload_release(*sys.argv[2:10])
           else:
               raise SystemExit("Unknown metadata command")
           PY
 
           python3 "$TEMP_DIR/metadata.py" migrate-index
 
+          # Git rejects files of 100 MiB and up; release assets must be under 2 GiB.
+          MAX_SIZE=$((100 * 1024 * 1024))
+          MAX_RELEASE_SIZE=$((2 * 1024 * 1024 * 1024))
+          if [[ "$RELEASE_MODE" == never ]]; then
+            DOWNLOAD_LIMIT=$((MAX_SIZE - 1))
+          else
+            DOWNLOAD_LIMIT=$((MAX_RELEASE_SIZE - 1))
+          fi
+
           if [[ -n "$DOWNLOAD_URL" ]]; then
             # Download outside the repository so temporary files are never committed.
+            # --max-filesize stops oversized downloads early when the size is known.
             (
               cd "$TEMP_DIR/download"
               curl --fail --silent --show-error --location --globoff \
+                --max-filesize "$DOWNLOAD_LIMIT" \
                 --remote-name --remote-header-name -- "$DOWNLOAD_URL"
             )
 
@@ -424,18 +684,35 @@ jobs:
             echo "Downloaded file: ${DOWNLOADED_PATH##*/}"
 
             FILE_SIZE=$(wc -c < "$DOWNLOADED_PATH")
-            MAX_SIZE=$((100 * 1024 * 1024))
-            if [ "$FILE_SIZE" -gt "$MAX_SIZE" ]; then
-              echo "Error: File size ($((FILE_SIZE / 1024 / 1024)) MB) exceeds the 100MB limit."
+            USE_RELEASE=false
+            if [[ "$RELEASE_MODE" == always ]]; then
+              USE_RELEASE=true
+            elif [[ "$RELEASE_MODE" == auto && "$FILE_SIZE" -ge "$MAX_SIZE" ]]; then
+              USE_RELEASE=true
+            fi
+            if [[ "$USE_RELEASE" == false && "$FILE_SIZE" -ge "$MAX_SIZE" ]]; then
+              echo "Error: File size ($((FILE_SIZE / 1024 / 1024)) MB) is over the 100MB repository limit. Run again with release set to auto or always."
               exit 1
             fi
+            if [[ "$USE_RELEASE" == true && "$FILE_SIZE" -ge "$MAX_RELEASE_SIZE" ]]; then
+              echo "Error: File size ($((FILE_SIZE / 1024 / 1024)) MB) is over the 2GB release asset limit."
+              exit 1
+            fi
+            echo "Upload to release: $USE_RELEASE"
 
             FILE_TYPE=$(file -b -- "$DOWNLOADED_PATH")
             FILE_SIZE_HR=$(python3 "$TEMP_DIR/metadata.py" size "$FILE_SIZE")
             FILE_MD5=$(md5sum -- "$DOWNLOADED_PATH" | awk '{print $1}')
             FILE_SHA1=$(sha1sum -- "$DOWNLOADED_PATH" | awk '{print $1}')
             FILE_SHA256=$(sha256sum -- "$DOWNLOADED_PATH" | awk '{print $1}')
-            FILE_CRC32=$(python3 -c "import sys, binascii; print(format(binascii.crc32(open(sys.argv[1], 'rb').read()) & 0xFFFFFFFF, '08x'))" "$DOWNLOADED_PATH")
+            FILE_CRC32=$(python3 -c "
+          import sys, binascii
+          crc = 0
+          with open(sys.argv[1], 'rb') as handle:
+              for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                  crc = binascii.crc32(chunk, crc)
+          print(format(crc & 0xFFFFFFFF, '08x'))
+          " "$DOWNLOADED_PATH")
             FILE_MOD_TIME=$(stat -c "%y" -- "$DOWNLOADED_PATH")
           else
             echo "No URL provided; skipping download."
@@ -512,8 +789,33 @@ jobs:
             echo "Moving existing files is disabled; keeping existing folders."
           fi
 
-          # Every download goes directly into the repository root.
-          if [[ -n "$DOWNLOADED_PATH" ]]; then
+          if [[ -n "$DOWNLOADED_PATH" && "$USE_RELEASE" == true ]]; then
+            # Upload to a release; the repository only gets a redirect page.
+            {
+              if [[ -n "$RELEASE_NOTES" ]]; then
+                printf '%s\n\n' "$RELEASE_NOTES"
+              fi
+              printf 'Downloaded by the workflow.\n\n'
+              printf -- '- Source URL: %s\n' "$DOWNLOAD_URL"
+              printf -- '- Size: %s\n' "$FILE_SIZE_HR"
+              printf -- '- Type: %s\n' "$FILE_TYPE"
+              printf -- '- SHA256: %s\n' "$FILE_SHA256"
+            } > "$TEMP_DIR/release-notes.md"
+            python3 "$TEMP_DIR/metadata.py" release-upload \
+              "$DOWNLOADED_PATH" "$REQUESTED_RELEASE_TAG" "download-$TIMESTAMP" \
+              "${RELEASE_NAME:-${DOWNLOADED_PATH##*/}}" \
+              "$TEMP_DIR/release-notes.md" "$(git rev-parse HEAD)" \
+              "$RELEASE_PRERELEASE" "$TEMP_DIR/release-info"
+            mapfile -d '' -t RELEASE_INFO < "$TEMP_DIR/release-info"
+            FILE="${RELEASE_INFO[0]}"
+            RELEASE_ASSET_URL="${RELEASE_INFO[1]}"
+            RELEASE_TAG="${RELEASE_INFO[2]}"
+            RELEASE_PAGE="${RELEASE_INFO[3]}"
+            RELEASE_UPLOADED=true
+            DOWNLOAD_ADDED=true
+            CURRENT_URL="$RELEASE_ASSET_URL"
+          elif [[ -n "$DOWNLOADED_PATH" ]]; then
+            # Other downloads go directly into the repository root.
             place_file "$DOWNLOADED_PATH" .
             FILE="${PLACED_PATH##*/}"
             DOWNLOAD_ADDED="$PLACED_NEW"
@@ -530,7 +832,8 @@ jobs:
           # Refresh the list for downloads, migrations, and direct repository pushes.
           python3 "$TEMP_DIR/metadata.py" index
           git add -f -- liste.txt
-          if git diff --staged --quiet; then
+          # A release upload always gets a commit-message log, even with no other changes.
+          if [[ "$RELEASE_UPLOADED" != true ]] && git diff --staged --quiet; then
             echo "No changes to commit"
             exit 0
           fi
@@ -543,7 +846,9 @@ jobs:
             MSG_NUMBER=$((MSG_NUMBER + 1))
           done
           {
-            if [ "$DOWNLOAD_ADDED" = true ]; then
+            if [ "$RELEASE_UPLOADED" = true ]; then
+              printf 'Add downloaded file "%s" to release %s\n' "$FILE" "$RELEASE_TAG"
+            elif [ "$DOWNLOAD_ADDED" = true ]; then
               printf 'Add downloaded file "%s"\n' "$FILE"
             else
               printf 'Update repository file list and metadata\n'
@@ -560,6 +865,10 @@ jobs:
               printf -- '- SHA1: %s\n' "$FILE_SHA1"
               printf -- '- SHA256: %s\n' "$FILE_SHA256"
               printf -- '- Source URL: %s\n' "$DOWNLOAD_URL"
+              if [ "$RELEASE_UPLOADED" = true ]; then
+                printf -- '- Release: %s\n' "$RELEASE_PAGE"
+                printf -- '- Release Asset URL: %s\n' "$RELEASE_ASSET_URL"
+              fi
             else
               printf '\nNo download requested.\n'
             fi
@@ -574,4 +883,3 @@ jobs:
           git add -f -- liste.txt
           git commit -F "$MSG_FILE"
           git push
-
