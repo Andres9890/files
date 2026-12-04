@@ -1,0 +1,17 @@
+Add downloaded file "Ages-of-Conflict-v4-5-2-mod.apk" to release a
+
+Move existing files to root: false
+
+Metadata:
+- File: Ages-of-Conflict-v4-5-2-mod.apk
+- Size: 113.37 MB (118879959 bytes)
+- Type: Android package (APK), with AndroidManifest.xml
+- Modified Time: 2026-12-04 13:07:59.853868799 +0000
+- CRC32: a5f22caa
+- MD5: 9e91e8d0a764239953d9ccd42e9fea5b
+- SHA1: 1f4c6f7bf1139af71f517ee4c8a0f2a64dca8b5f
+- SHA256: 31bdbd38807e58f426915d7f971c47f9efc4b586d3d6b04258f22b6b9c279db1
+- Source URL: https://d43.dwnserver.com/download/433ed0cd-07c6-4615-a821-571fc669cf5e/Ages-of-Conflict-v4-5-2-mod.apk/
+- Release: https://github.com/Andres9890/files/releases/tag/a
+- Release Asset URL: https://github.com/Andres9890/files/releases/download/a/Ages-of-Conflict-v4-5-2-mod.apk
+- Current URL: https://github.com/Andres9890/files/releases/download/a/Ages-of-Conflict-v4-5-2-mod.apk
