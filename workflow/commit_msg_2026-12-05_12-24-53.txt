@@ -3,7 +3,7 @@ Add downloaded file "Interactive%20SpongeBob%20v1.3.ipa"
 Move existing files to root: false
 
 Metadata:
-- File: Interactive%20SpongeBob%20v1.3.ipa
+- File: Interactive SpongeBob v1.3.ipa
 - Size: 1.41 MB (1480266 bytes)
 - Type: Zip archive data, made by v0.0, extract using at least v2.0, last modified Oct 19 2012 19:22:12, uncompressed size 41656, method=deflate
 - Modified Time: 2026-12-05 12:24:55.559561648 +0000
@@ -12,4 +12,4 @@ Metadata:
 - SHA1: 96699d23a10d3f302ba9702036e5a749908f4c3e
 - SHA256: 5cdc1658554ef645f07c4cab602bea736944c2d1199538ebdc344ecfb9c3aa64
 - Source URL: https://archive.org/download/talking-spongebob/Interactive%20SpongeBob%20v1.3.ipa
-- Current URL: https://download.files.int.yt/Interactive%2520SpongeBob%2520v1.3.ipa
+- Current URL: https://download.files.int.yt/Interactive%20SpongeBob%20v1.3.ipa
